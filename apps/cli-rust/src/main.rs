@@ -1,74 +1,65 @@
-mod console {
-    pub mod chat;
-}
-mod crypto;
-mod peer {
-    pub mod p2p;
-}
+mod tui;
+mod keyring;
+mod peer;
+// mod vault;
 
-use crypto::cipher::{Cipher, CipherError, MemoryStore};
+use tui::{prompt_room_code, prompt_username, App};
+// use crypto::cipher::{Cipher, MemoryStore};
+use peer::Node;
 
-use ctrlc;
+use std::io;
 use std::process;
+use tokio::sync::mpsc;
 
-#[tokio::main]
-async fn main() -> () {
-    ctrlc::set_handler(move || {
-        println!("Bye...!");
-        process::exit(0);
-    })
-    .expect("Error setting Ctrl-C handler");
+use crate::tui::run_tui;
 
-    console::chat::print_ascii_banner();
-
-    // Start cipher
-    let pass = "testing";
-    let mut cipher = setup(pass).expect("Failed to setup cipher");
-
-    println!(
-        "Cipher setup complete!: fingerprint: {}",
-        cipher.export_fingerprint().unwrap()
-    );
-    println!("public key: {}", cipher.export_public_key().unwrap());
-
-    let user = "Syx";
-    let recipient = "Arcane";
-
-    let peer_id = "arcane";
-    let recipient_cipher = setup_recipient().expect("Failed to setup recipient cipher");
-    let recipient_pub_key = recipient_cipher.export_public_key().unwrap();
-
-    cipher
-        .register_peer(peer_id, &recipient_pub_key)
-        .expect("Failed to register peer");
-
-    loop {
-        let msg = console::chat::chat_prompt(user);
-        if msg.trim().eq_ignore_ascii_case("/exit") {
-            break;
-        }
-
-        let ghost = cipher.encrypt_text(&msg, peer_id).unwrap();
-
-        console::chat::print_message(recipient, &ghost);
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    if let Err(e) = run().await {
+        eprintln!("Error: {}", e);
+        process::exit(1);
     }
 }
 
-fn setup(_password: &str) -> Result<Cipher<MemoryStore>, CipherError> {
-    let mut cipher = Cipher::new(MemoryStore::new());
+async fn run() -> io::Result<()> {
+    /* ---------------- crypto ---------------- */
+    let mut cipher = keyring::KeyStore::new();
+    cipher.init(None).expect("Failed to setup cipher");
 
-    println!("Generating keypairs!");
-    cipher.init(None)?;
+    /* ---------------- user input ---------------- */
+    let username = prompt_username();
+    let room_code = prompt_room_code();
 
-    Ok(cipher)
-}
+    /* ---------------- channels ---------------- */
+    let (msg_tx, mut msg_rx) = mpsc::unbounded_channel();
 
-// Only por test
-fn setup_recipient() -> Result<Cipher<MemoryStore>, CipherError> {
-    let mut cipher = Cipher::new(MemoryStore::new());
+    /* ---------------- p2p node ---------------- */
+    let node = Node::new(msg_tx).await.expect("Failed to create P2P node");
 
-    println!("Connecting...");
-    cipher.init(None)?;
+    let handle = node.handle.clone();
+    handle.join_room(room_code.clone());
 
-    Ok(cipher)
+    /* ---------------- ui ---------------- */
+    let mut app = App::new(username, room_code.clone());
+    app.add_message("System".to_string(), format!("Joined room: {}", room_code));
+    app.dirty = true;
+
+    /* ---------------- message handler (NO APP MOVE) ---------------- */
+    let ui_tx = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+
+    let ui_tx_clone = ui_tx.clone();
+
+    tokio::spawn(async move {
+        while let Some(msg) = msg_rx.recv().await {
+            let content = String::from_utf8_lossy(&msg.content).to_string();
+
+            let formatted = format!("{}: {}", msg.sender, content);
+
+            ui_tx_clone.lock().unwrap().push(formatted);
+        }
+    });
+
+    run_tui(&mut app)?;
+
+    Ok(())
 }

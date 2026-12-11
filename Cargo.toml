@@ -1,6 +1,10 @@
 [workspace]
 resolver = "2"
-members = [
-  "apps/cli-rust",
-]
+members = ["apps/cli"]
 
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

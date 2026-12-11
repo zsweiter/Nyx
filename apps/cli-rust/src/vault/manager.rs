@@ -1,74 +1,142 @@
-use keyring::Entry;
+use dirs;
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 #[derive(Error, Debug)]
-pub enum KeyringError {
-    #[error("Keyring operation failed: {0}")]
+pub enum VaultError {
+    #[error("Vault operation failed: {0}")]
     OperationFailed(String),
+
+    #[error("File not found: {0}")]
+    FileNotFound(String),
+
+    #[error("Invalid data format: {0}")]
+    InvalidDataFormat(String),
+
+    #[error("IO error: {0}")]
+    IoError(#[from] io::Error),
 }
 
+/// Simple key-value store for storing secrets
+#[derive(Serialize, Deserialize, Clone, Default)]
+struct Store {
+    /// Map of key names to their values (as strings)
+    data: std::collections::HashMap<String, String>,
+}
+
+/// Manager for storing and retrieving secrets in the filesystem
 pub struct SecretManager {
-    service: String,
-    user: String,
+    /// Path to the storage file
+    storage_path: PathBuf,
+    /// In-memory cache of the store
+    store: Store,
 }
 
 impl SecretManager {
-    pub fn new(service: &str, user: &str) -> Self {
+    /// Create a new SecretManager instance
+    ///
+    /// # Arguments
+    /// * `app_name` - Name of the application (used to determine storage directory)
+    /// * `user_name` - Optional user name for multi-user systems
+    pub fn new(app_name: &str, user_name: Option<&str>) -> Self {
+        // Determine the config directory using dirs crate
+        let mut config_dir = dirs::config_dir().expect("Failed to get config directory");
+
+        // Create app-specific directory: {config_dir}/{app_name}/
+        config_dir.push(app_name);
+        if let Some(user) = user_name {
+            config_dir.push(user);
+        }
+
+        // Ensure the directory exists
+        let _ = fs::create_dir_all(&config_dir);
+
+        // Set the storage file path
+        let storage_path = config_dir.join("secrets.json");
+
+        // Load existing store or create new one
+        let store = Self::load_store(&storage_path).unwrap_or_default();
+
         Self {
-            service: service.to_string(),
-            user: user.to_string(),
+            storage_path,
+            store,
         }
     }
 
-    pub fn set_secret(&self, secret: &str) -> Result<(), KeyringError> {
-        let entry = Entry::new(&self.service, &self.user).map_err(|e| KeyringError::OperationFailed(e.to_string()))?;
-        entry.set_password(secret).map_err(|e| KeyringError::OperationFailed(e.to_string()))
-    }
-
-    pub fn get_secret(&self) -> Result<String, KeyringError> {
-        let entry = Entry::new(&self.service, &self.user).map_err(|e| KeyringError::OperationFailed(e.to_string()))?;
-        entry.get_password().map_err(|e| KeyringError::OperationFailed(e.to_string()))
-    }
-
-    pub fn delete_secret(&self) -> Result<(), KeyringError> {
-        let entry = Entry::new(&self.service, &self.user).map_err(|e| KeyringError::OperationFailed(e.to_string()))?;
-        entry.delete_credential().map_err(|e| KeyringError::OperationFailed(e.to_string()))
-    }
-}
-use keyring::Entry;
-use thiserror::Error;
-
-#[derive(Error, Debug)]
-pub enum KeyringError {
-    #[error("Keyring operation failed: {0}")]
-    OperationFailed(String),
-}
-
-pub struct SecretManager {
-    service: String,
-    user: String,
-}
-
-impl SecretManager {
-    pub fn new(service: &str, user: &str) -> Self {
-        Self {
-            service: service.to_string(),
-            user: user.to_string(),
+    /// Load the store from disk
+    fn load_store<P: AsRef<Path>>(path: P) -> Result<Store, VaultError> {
+        let path = path.as_ref();
+        if !path.exists() {
+            return Ok(Store::default());
         }
+
+        let contents = fs::read_to_string(path)?;
+        let store: Store = serde_json::from_str(&contents)
+            .map_err(|e| VaultError::InvalidDataFormat(e.to_string()))?;
+
+        Ok(store)
     }
 
-    pub fn set_secret(&self, secret: &str) -> Result<(), KeyringError> {
-        let entry = Entry::new(&self.service, &self.user).map_err(|e| KeyringError::OperationFailed(e.to_string()))?;
-        entry.set_password(secret).map_err(|e| KeyringError::OperationFailed(e.to_string()))
+    /// Save the store to disk
+    fn save_store(&self) -> Result<(), VaultError> {
+        let contents = serde_json::to_string(&self.store)
+            .map_err(|e| VaultError::InvalidDataFormat(e.to_string()))?;
+
+        fs::write(&self.storage_path, contents)?;
+        Ok(())
     }
 
-    pub fn get_secret(&self) -> Result<String, KeyringError> {
-        let entry = Entry::new(&self.service, &self.user).map_err(|e| KeyringError::OperationFailed(e.to_string()))?;
-        entry.get_password().map_err(|e| KeyringError::OperationFailed(e.to_string()))
+    /// Set a secret value
+    ///
+    /// # Arguments
+    /// * `key` - The key to store the secret under
+    /// * `value` - The secret value to store
+    pub fn set_secret(&mut self, key: &str, value: &str) -> Result<(), VaultError> {
+        self.store.data.insert(key.to_string(), value.to_string());
+        self.save_store()?;
+        Ok(())
     }
 
-    pub fn delete_secret(&self) -> Result<(), KeyringError> {
-        let entry = Entry::new(&self.service, &self.user).map_err(|e| KeyringError::OperationFailed(e.to_string()))?;
-        entry.delete_credential().map_err(|e| KeyringError::OperationFailed(e.to_string()))
+    /// Get a secret value
+    ///
+    /// # Arguments
+    /// * `key` - The key to retrieve
+    ///
+    /// # Returns
+    /// * `Ok(Some(value))` if the key exists
+    /// * `Ok(None)` if the key doesn't exist
+    /// * `Err(VaultError)` if there was an error
+    pub fn get_secret(&self, key: &str) -> Result<Option<String>, VaultError> {
+        Ok(self.store.data.get(key).cloned())
+    }
+
+    /// Delete a secret
+    ///
+    /// # Arguments
+    /// * `key` - The key to delete
+    pub fn delete_secret(&mut self, key: &str) -> Result<(), VaultError> {
+        self.store.data.remove(key);
+        self.save_store()?;
+        Ok(())
+    }
+
+    /// Check if a key exists
+    ///
+    /// # Arguments
+    /// * `key` - The key to check
+    ///
+    /// # Returns
+    /// * `Ok(true)` if the key exists
+    /// * `Ok(false)` if the key doesn't exist
+    /// * `Err(VaultError)` if there was an error
+    pub fn has_key(&self, key: &str) -> Result<bool, VaultError> {
+        Ok(self.store.data.contains_key(key))
     }
 }
+
+// Alias for backward compatibility with existing code
+pub type KeyringError = VaultError;
+pub type SecretEntry = String;

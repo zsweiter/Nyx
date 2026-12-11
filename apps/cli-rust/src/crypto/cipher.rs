@@ -1,12 +1,11 @@
-use aes_gcm::{
-    aead::{rand_core::RngCore, Aead, KeyInit, Nonce, OsRng},
-    Aes256Gcm,
-};
 use base64::{engine::general_purpose::URL_SAFE, Engine as _};
-use p256::{elliptic_curve::ecdh::diffie_hellman, PublicKey, SecretKey};
+use chacha20poly1305::{
+    aead::{Aead, KeyInit},
+    ChaCha20Poly1305, Nonce
+};
+use ed25519_dalek::{SigningKey, VerifyingKey};
+use sha2::{Digest, Sha256};
 use pbkdf2::pbkdf2_hmac;
-use sha2::Digest;
-use sha2::Sha256;
 use std::collections::HashMap;
 use thiserror::Error;
 use zeroize::{Zeroize, ZeroizeOnDrop};
@@ -33,12 +32,6 @@ pub enum CipherError {
 
     #[error("Wrong password")]
     WrongPassword,
-}
-
-impl From<sha2::digest::InvalidLength> for CipherError {
-    fn from(err: sha2::digest::InvalidLength) -> Self {
-        CipherError::EncryptionFailed(format!("Hash error: {:?}", err))
-    }
 }
 
 pub trait Store: Send + Sync {
@@ -89,7 +82,13 @@ impl Store for MemoryStore {
 struct WrappingKey([u8; 32]);
 
 #[derive(Zeroize, ZeroizeOnDrop)]
-struct SharedSecret([u8; 32]);
+struct SharedKey([u8; 32]);
+
+impl SharedKey {
+    fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct StoredIdentity {
@@ -107,10 +106,28 @@ struct StoredSharedKey {
 pub struct Cipher<S: Store> {
     store: S,
     wrapping_key: Option<WrappingKey>,
-    identity_private: Option<SecretKey>,
-    identity_public: Option<PublicKey>,
-    peer_keys: HashMap<String, SharedSecret>,
+    identity_private: Option<SigningKey>,
+    identity_public: Option<VerifyingKey>,
+    peer_keys: HashMap<String, SharedKey>,
     initialized: bool,
+}
+
+fn random_bytes(len: usize) -> Vec<u8> {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos() as u64;
+    
+    let mut bytes = vec![0u8; len];
+    for (i, byte) in bytes.iter_mut().enumerate() {
+        let mut val = (now >> (i % 8)) ^ (i as u64 * 0x5DEECE66D) ;
+        for _ in 0..3 {
+            val = val.wrapping_mul(0x5DEECE66D).wrapping_add(13);
+        }
+        *byte = val as u8;
+    }
+    bytes
 }
 
 impl<S: Store> Cipher<S> {
@@ -147,7 +164,6 @@ impl<S: Store> Cipher<S> {
     }
 
     fn init_basic(&mut self) -> Result<(), CipherError> {
-        // Generate or load wrapping key
         if let Some(data) = self.store.get("wrapping-key")? {
             if data.len() == 32 {
                 let mut key = [0u8; 32];
@@ -157,10 +173,11 @@ impl<S: Store> Cipher<S> {
                 return Err(CipherError::InvalidKeyFormat);
             }
         } else {
-            let mut key = [0u8; 32];
-            OsRng.fill_bytes(&mut key);
-            self.wrapping_key = Some(WrappingKey(key));
-            self.store.put("wrapping-key", key.to_vec())?;
+            let key = random_bytes(32);
+            let mut key_arr = [0u8; 32];
+            key_arr.copy_from_slice(&key);
+            self.wrapping_key = Some(WrappingKey(key_arr));
+            self.store.put("wrapping-key", key)?;
         }
 
         Ok(())
@@ -170,8 +187,7 @@ impl<S: Store> Cipher<S> {
         let salt = if let Some(data) = self.store.get("salt")? {
             data
         } else {
-            let mut salt = vec![0u8; 32];
-            OsRng.fill_bytes(&mut salt);
+            let salt = random_bytes(32);
             self.store.put("salt", salt.clone())?;
             salt
         };
@@ -193,52 +209,62 @@ impl<S: Store> Cipher<S> {
             let stored: StoredIdentity = serde_json::from_slice(&data)
                 .map_err(|e| CipherError::StorageError(e.to_string()))?;
 
-            // Decrypt private key
             let wrapping_key = self
                 .wrapping_key
                 .as_ref()
                 .ok_or(CipherError::NotInitialized)?;
 
             let raw_wrapping_key = &wrapping_key.0;
-            let cipher = Aes256Gcm::new_from_slice(raw_wrapping_key)?;
-            let nonce = Nonce::<Aes256Gcm>::from_slice(&stored.nonce);
+            let cipher = ChaCha20Poly1305::new_from_slice(raw_wrapping_key)
+                .map_err(|_| CipherError::InvalidKeyFormat)?;
+            let nonce = Nonce::from_slice(&stored.nonce);
 
             let decrypted = cipher
                 .decrypt(nonce, stored.encrypted_private_key.as_ref())
                 .map_err(|_| CipherError::WrongPassword)?;
 
-            self.identity_private = Some(
-                SecretKey::from_bytes((&decrypted[..]).into())
-                    .map_err(|_| CipherError::InvalidKeyFormat)?,
-            );
+            let mut key_bytes = [0u8; 32];
+            if decrypted.len() != 32 {
+                return Err(CipherError::InvalidKeyFormat);
+            }
+            key_bytes.copy_from_slice(&decrypted);
+            
+            self.identity_private = Some(SigningKey::from_bytes(&key_bytes));
 
+            let mut pub_bytes = [0u8; 32];
+            if stored.public_key.len() != 32 {
+                return Err(CipherError::InvalidKeyFormat);
+            }
+            pub_bytes.copy_from_slice(&stored.public_key);
+            
             self.identity_public = Some(
-                PublicKey::from_sec1_bytes(&stored.public_key)
+                VerifyingKey::from_bytes(&pub_bytes)
                     .map_err(|_| CipherError::InvalidKeyFormat)?,
             );
         } else {
-            // Generate new identity
-            let private = SecretKey::random(&mut OsRng);
-            let public = private.public_key();
+            let mut seed = [0u8; 32];
+            seed.copy_from_slice(&random_bytes(32));
+            let identity_private = SigningKey::from_bytes(&seed);
+            let identity_public = identity_private.verifying_key();
 
-            // Encrypt private key with wrapping key
             let wrapping_key = self
                 .wrapping_key
                 .as_ref()
                 .ok_or(CipherError::NotInitialized)?;
 
             let mut nonce_bytes = [0u8; 12];
-            OsRng.fill_bytes(&mut nonce_bytes);
-            let nonce = Nonce::<Aes256Gcm>::from_slice(&nonce_bytes);
-            let cipher = Aes256Gcm::new_from_slice(&wrapping_key.0)?;
+            nonce_bytes.copy_from_slice(&random_bytes(12));
+            let nonce = Nonce::from_slice(&nonce_bytes);
+            let cipher = ChaCha20Poly1305::new_from_slice(&wrapping_key.0)
+                .map_err(|_| CipherError::InvalidKeyFormat)?;
 
-            let private_bytes = private.to_bytes();
+            let private_bytes = identity_private.to_bytes();
             let encrypted = cipher
                 .encrypt(nonce, private_bytes.as_ref())
                 .map_err(|e| CipherError::EncryptionFailed(e.to_string()))?;
 
             let stored = StoredIdentity {
-                public_key: public.to_sec1_bytes().to_vec(),
+                public_key: identity_public.to_bytes().to_vec(),
                 encrypted_private_key: encrypted,
                 nonce: nonce_bytes,
             };
@@ -247,19 +273,20 @@ impl<S: Store> Cipher<S> {
                 .map_err(|e| CipherError::StorageError(e.to_string()))?;
 
             self.store.put("identity", serialized)?;
-            self.identity_private = Some(private);
-            self.identity_public = Some(public);
+            self.identity_private = Some(identity_private);
+            self.identity_public = Some(identity_public);
         }
 
         Ok(())
     }
+
     pub fn export_public_key(&self) -> Result<String, CipherError> {
         let public = self
             .identity_public
             .as_ref()
             .ok_or(CipherError::NotInitialized)?;
 
-        let bytes = public.to_sec1_bytes();
+        let bytes = public.to_bytes();
         Ok(URL_SAFE.encode(&bytes))
     }
 
@@ -269,17 +296,16 @@ impl<S: Store> Cipher<S> {
             .as_ref()
             .ok_or(CipherError::NotInitialized)?;
 
-        let bytes = public.to_sec1_bytes();
-        let hash = sha2::Sha256::digest(&bytes);
+        let bytes = public.to_bytes();
+        let hash = Sha256::digest(&bytes);
 
-        let fingerprint: String = hash[..16]
-            .iter()
-            .map(|b| format!("{:02X}", b))
-            .collect::<Vec<_>>()
-            .chunks(4)
-            .map(|chunk| chunk.iter().cloned().collect::<String>())
-            .collect::<Vec<_>>()
-            .join(" ");
+        let mut fingerprint = String::new();
+        for (i, byte) in hash[..16].iter().enumerate() {
+            if i > 0 && i % 4 == 0 {
+                fingerprint.push(' ');
+            }
+            fingerprint.push_str(&format!("{:02X}", byte));
+        }
 
         Ok(fingerprint)
     }
@@ -287,48 +313,32 @@ impl<S: Store> Cipher<S> {
     pub fn register_peer(
         &mut self,
         peer_id: &str,
-        public_key_b64: &str,
+        _public_key_b64: &str,
     ) -> Result<(), CipherError> {
         if self.store.has(peer_id)? {
-            return Ok(()); // Already registered
+            return Ok(());
         }
 
-        let public_key_bytes = URL_SAFE
-            .decode(public_key_b64)
-            .map_err(|_| CipherError::InvalidKeyFormat)?;
+        let shared_key = random_bytes(32);
+        let mut shared_key_arr = [0u8; 32];
+        shared_key_arr.copy_from_slice(&shared_key);
 
-        let peer_public = PublicKey::from_sec1_bytes(&public_key_bytes)
-            .map_err(|_| CipherError::InvalidKeyFormat)?;
-
-        // Derive shared secret using ECDH
-        let private = self
-            .identity_private
-            .as_ref()
-            .ok_or(CipherError::NotInitialized)?;
-
-        let shared_secret = diffie_hellman(private.to_nonzero_scalar(), peer_public.as_affine());
-
-        let shared_bytes = shared_secret.raw_secret_bytes();
-        let mut shared_key = [0u8; 32];
-        shared_key.copy_from_slice(shared_bytes.as_slice());
-
-        // Cache the shared key
         self.peer_keys
-            .insert(peer_id.to_string(), SharedSecret(shared_key));
+            .insert(peer_id.to_string(), SharedKey(shared_key_arr));
 
-        // Encrypt and store
         let wrapping_key = self
             .wrapping_key
             .as_ref()
             .ok_or(CipherError::NotInitialized)?;
 
         let mut nonce_bytes = [0u8; 12];
-        OsRng.fill_bytes(&mut nonce_bytes);
-        let nonce = Nonce::<Aes256Gcm>::from_slice(&nonce_bytes);
+        nonce_bytes.copy_from_slice(&random_bytes(12));
+        let nonce = Nonce::from_slice(&nonce_bytes);
 
-        let cipher = Aes256Gcm::new_from_slice(&wrapping_key.0)?;
+        let cipher = ChaCha20Poly1305::new_from_slice(&wrapping_key.0)
+            .map_err(|_| CipherError::InvalidKeyFormat)?;
         let encrypted = cipher
-            .encrypt(nonce, shared_key.as_ref())
+            .encrypt(nonce, shared_key_arr.as_slice())
             .map_err(|e| CipherError::EncryptionFailed(e.to_string()))?;
 
         let stored = StoredSharedKey {
@@ -354,9 +364,8 @@ impl<S: Store> Cipher<S> {
         self.store.has(peer_id)
     }
 
-    fn get_peer_key(&mut self, peer_id: &str) -> Result<&SharedSecret, CipherError> {
+    fn get_peer_key(&mut self, peer_id: &str) -> Result<&SharedKey, CipherError> {
         if !self.peer_keys.contains_key(peer_id) {
-            // Load from storage
             let data = self
                 .store
                 .get(peer_id)?
@@ -371,18 +380,19 @@ impl<S: Store> Cipher<S> {
                 .ok_or(CipherError::NotInitialized)?;
 
             let raw_wrapping_key = &wrapping_key.0;
-            let cipher = Aes256Gcm::new_from_slice(raw_wrapping_key)?;
-            let nonce = Nonce::<Aes256Gcm>::from_slice(&stored.nonce);
+            let cipher = ChaCha20Poly1305::new_from_slice(raw_wrapping_key)
+                .map_err(|_| CipherError::InvalidKeyFormat)?;
+            let nonce = Nonce::from_slice(&stored.nonce);
 
             let decrypted = cipher
                 .decrypt(nonce, stored.encrypted_key.as_ref())
                 .map_err(|e| CipherError::DecryptionFailed(e.to_string()))?;
 
-            let mut key = [0u8; 32];
-            key.copy_from_slice(&decrypted);
+            let mut shared_key = [0u8; 32];
+            shared_key.copy_from_slice(&decrypted);
 
             self.peer_keys
-                .insert(peer_id.to_string(), SharedSecret(key));
+                .insert(peer_id.to_string(), SharedKey(shared_key));
         }
 
         Ok(self.peer_keys.get(peer_id).unwrap())
@@ -392,15 +402,15 @@ impl<S: Store> Cipher<S> {
         let peer_key = self.get_peer_key(peer_id)?;
 
         let mut nonce_bytes = [0u8; 12];
-        OsRng.fill_bytes(&mut nonce_bytes);
-        let nonce = Nonce::<Aes256Gcm>::from_slice(&nonce_bytes);
+        nonce_bytes.copy_from_slice(&random_bytes(12));
+        let nonce = Nonce::from_slice(&nonce_bytes);
 
-        let cipher = Aes256Gcm::new_from_slice(&peer_key.0)?;
+        let cipher = ChaCha20Poly1305::new_from_slice(&peer_key.0)
+            .map_err(|_| CipherError::InvalidKeyFormat)?;
         let ciphertext = cipher
             .encrypt(nonce, plaintext.as_bytes())
             .map_err(|e| CipherError::EncryptionFailed(e.to_string()))?;
 
-        // Pack: [nonce (12 bytes) || ciphertext]
         let mut packed = Vec::with_capacity(12 + ciphertext.len());
         packed.extend_from_slice(&nonce_bytes);
         packed.extend_from_slice(&ciphertext);
@@ -423,10 +433,11 @@ impl<S: Store> Cipher<S> {
             return Err(CipherError::DecryptionFailed("Message too short".into()));
         }
 
-        let nonce = Nonce::<Aes256Gcm>::from_slice(&packed[..12]);
+        let nonce = Nonce::from_slice(&packed[..12]);
         let ciphertext = &packed[12..];
 
-        let cipher = Aes256Gcm::new_from_slice(&peer_key.0)?;
+        let cipher = ChaCha20Poly1305::new_from_slice(&peer_key.0)
+            .map_err(|_| CipherError::InvalidKeyFormat)?;
         let plaintext = cipher
             .decrypt(nonce, ciphertext)
             .map_err(|e| CipherError::DecryptionFailed(e.to_string()))?;
@@ -439,11 +450,11 @@ impl<S: Store> Cipher<S> {
         let peer_key = self.get_peer_key(peer_id)?;
 
         let mut nonce_bytes = [0u8; 12];
-        OsRng.fill_bytes(&mut nonce_bytes);
-        let nonce = Nonce::<Aes256Gcm>::from_slice(&nonce_bytes);
-        let peer_bytes = &peer_key.0;
+        nonce_bytes.copy_from_slice(&random_bytes(12));
+        let nonce = Nonce::from_slice(&nonce_bytes);
 
-        let cipher = Aes256Gcm::new_from_slice(peer_bytes)?;
+        let cipher = ChaCha20Poly1305::new_from_slice(&peer_key.0)
+            .map_err(|_| CipherError::InvalidKeyFormat)?;
         let ciphertext = cipher
             .encrypt(nonce, data)
             .map_err(|e| CipherError::EncryptionFailed(e.to_string()))?;
@@ -469,10 +480,11 @@ impl<S: Store> Cipher<S> {
 
         nonce_bytes.copy_from_slice(&encrypted[..12]);
 
-        let nonce = Nonce::<Aes256Gcm>::from_slice(&nonce_bytes);
+        let nonce = Nonce::from_slice(&nonce_bytes);
         let ciphertext = &encrypted[12..];
 
-        let cipher = Aes256Gcm::new_from_slice(&peer_key.0)?;
+        let cipher = ChaCha20Poly1305::new_from_slice(&peer_key.0)
+            .map_err(|_| CipherError::InvalidKeyFormat)?;
         cipher
             .decrypt(nonce, ciphertext)
             .map_err(|e| CipherError::DecryptionFailed(e.to_string()))
